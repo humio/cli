@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -448,7 +449,8 @@ func (p *aggregatePrinter) print(result api.QueryResult) {
 
 	if len(p.columns) == 1 && len(result.Events) == 1 {
 		// single column, single result, just print it
-		fmt.Fprintln(p.w, result.Events[0][p.columns[0]])
+		column := p.columns[0]
+		fmt.Fprintln(p.w, formatFieldValue(column, result.Events[0][column]))
 		return
 	}
 
@@ -464,7 +466,7 @@ func (p *aggregatePrinter) print(result api.QueryResult) {
 		for _, i := range p.columns {
 			v, hasField := e[i]
 			if hasField {
-				r = append(r, fmt.Sprint(v))
+				r = append(r, formatFieldValue(i, v))
 			} else {
 				r = append(r, "")
 			}
@@ -474,4 +476,19 @@ func (p *aggregatePrinter) print(result api.QueryResult) {
 
 	t.Render()
 	fmt.Fprintln(p.w)
+}
+
+// formatFieldValue formats a value for the aggregate table. Fields with an
+// entry in fieldPrinters, such as @timestamp, are formatted with it, and other
+// numbers are written in full rather than in exponent form.
+func formatFieldValue(field string, v interface{}) string {
+	if printer, ok := fieldPrinters[field]; ok {
+		if s, ok := printer(v); ok {
+			return s
+		}
+	}
+	if f, ok := v.(float64); ok {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	return fmt.Sprint(v)
 }
