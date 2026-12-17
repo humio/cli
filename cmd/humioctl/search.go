@@ -34,10 +34,27 @@ func newSearchCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "search [flags] <repo> <query>",
 		Short: "Search",
-		Args:  cobra.ExactArgs(2),
+		Long: `Search a repository or view.
+
+By default, event lists are printed using the --fmt template, and aggregate
+results (from functions such as groupBy(), table() or sort()) are printed as a
+table for people to read. Set --fmt explicitly to use the template for
+aggregate results too.
+
+Aggregate rows are printed in the order the query produced them. With --live,
+aggregate results are printed in full on every update, separated by a blank
+line.`,
+		Example: `  humioctl search --fmt '{status} {_count}' myrepo 'groupBy(status)'`,
+		Args:    cobra.ExactArgs(2),
 		Run: func(cmd *cobra.Command, args []string) {
 			repository := args[0]
 			queryString := args[1]
+			output := searchOutputOptions{
+				template:    fmtStr,
+				templateSet: cmd.Flags().Changed("fmt"),
+				noWrap:      noWrap,
+			}
+
 			client := NewApiClient(cmd)
 
 			ctx := contextCancelledOnInterrupt(context.Background())
@@ -86,15 +103,7 @@ func newSearchCmd() *cobra.Command {
 					return err
 				}
 
-				var printer interface {
-					print(api.QueryResult)
-				}
-
-				if result.Metadata.IsAggregate {
-					printer = newAggregatePrinter(cmd.OutOrStdout(), noWrap)
-				} else {
-					printer = newEventListPrinter(cmd.OutOrStdout(), fmtStr)
-				}
+				printer := newSearchPrinter(cmd.OutOrStdout(), result.Metadata.IsAggregate, output)
 
 				for !result.Done {
 					if progress != nil {
@@ -155,7 +164,7 @@ func newSearchCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&start, "start", "s", "10m", "Query start time")
 	cmd.Flags().StringVarP(&end, "end", "e", "", "Query end time")
 	cmd.Flags().BoolVarP(&live, "live", "l", false, "Run a live search and keep outputting until interrupted.")
-	cmd.Flags().StringVarP(&fmtStr, "fmt", "f", "{@timestamp} {@rawstring}", "Format string if the result is an event list\n"+
+	cmd.Flags().StringVarP(&fmtStr, "fmt", "f", "{@timestamp} {@rawstring}", "Format string for each result row. Used for event lists, and for aggregate results when set explicitly.\n"+
 		"Insert fields by wrapping field names in brackets, e.g. {@timestamp}\n"+
 		"Limited format modifiers are supported such as {@timestamp:40} which will right align and left pad @timestamp to 40 characters.\n"+
 		"{@timestamp:-40} left aligns and right pads to 40 characters.")
@@ -322,12 +331,46 @@ var fieldPrinters = map[string]func(v interface{}) (string, bool){
 	},
 }
 
+type searchOutputOptions struct {
+	template    string
+	templateSet bool
+	noWrap      bool
+}
+
+type resultPrinter interface {
+	print(api.QueryResult)
+}
+
+func newSearchPrinter(w io.Writer, isAggregate bool, opts searchOutputOptions) resultPrinter {
+	switch {
+	case isAggregate && opts.templateSet:
+		return newAggregateTemplatePrinter(w, opts.template)
+	case isAggregate:
+		return newAggregatePrinter(w, opts.noWrap)
+	default:
+		return newEventListPrinter(w, opts.template)
+	}
+}
+
 type eventListPrinter struct {
 	printedIds     map[string]bool
 	printFields    []string
 	w              io.Writer
 	printEventFunc func(io.Writer, map[string]interface{})
 	fmt            string
+
+	// snapshots is set for aggregate results, where every poll returns the
+	// complete result in the order the query produced it.
+	snapshots bool
+	prints    int
+}
+
+// newAggregateTemplatePrinter prints aggregate results with a --fmt template.
+// Rows keep the order of the query, and every snapshot is printed in full.
+func newAggregateTemplatePrinter(w io.Writer, fmt string) *eventListPrinter {
+	p := newEventListPrinter(w, fmt)
+	p.snapshots = true
+	return p
 }
 
 func newEventListPrinter(w io.Writer, fmt string) *eventListPrinter {
@@ -385,6 +428,17 @@ func (p *eventListPrinter) initPrintFunc() {
 }
 
 func (p *eventListPrinter) print(result api.QueryResult) {
+	if p.snapshots {
+		if p.prints > 0 {
+			fmt.Fprintln(p.w)
+		}
+		p.prints++
+		for _, e := range result.Events {
+			p.printEventFunc(p.w, e)
+		}
+		return
+	}
+
 	sort.Slice(result.Events, func(i, j int) bool {
 		tsI, hasTsI := result.Events[i]["@timestamp"].(float64)
 		tsJ, hasTsJ := result.Events[j]["@timestamp"].(float64)
