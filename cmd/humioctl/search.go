@@ -41,19 +41,40 @@ results (from functions such as groupBy(), table() or sort()) are printed as a
 table for people to read. Set --fmt explicitly to use the template for
 aggregate results too.
 
+For output that scripts can rely on, use --format:
+  json    one JSON array per line (one line per update with --live)
+  ndjson  one JSON object per line
+  csv     comma-separated values with a header row
+  tsv     tab-separated values with a header row
+
+Values are output as LogScale returns them: most fields are strings, and
+@timestamp is a number of milliseconds since the epoch. Columns follow the
+field order of the query.
+
 Aggregate rows are printed in the order the query produced them. With --live,
 aggregate results are printed in full on every update, separated by a blank
-line.`,
-		Example: `  humioctl search --fmt '{status} {_count}' myrepo 'groupBy(status)'`,
-		Args:    cobra.ExactArgs(2),
+line; with --format json each update is one line instead, and csv and tsv
+repeat the header. For event lists, csv and tsv columns are fixed by the first
+events printed.`,
+		Example: `  humioctl search --fmt '{status} {_count}' myrepo 'groupBy(status)'
+  humioctl search --format csv myrepo 'groupBy(status)'
+  humioctl search --format ndjson myrepo 'table([@timestamp, status, url])' | jq .`,
+		Args: cobra.ExactArgs(2),
 		Run: func(cmd *cobra.Command, args []string) {
 			repository := args[0]
 			queryString := args[1]
+
+			formatFlag, err := cmd.Flags().GetString("format")
+			exitOnError(cmd, err, "error reading format flag")
+			outputFormat, err := parseSearchOutputFormat(formatFlag)
+			exitOnError(cmd, err, "invalid output options")
 			output := searchOutputOptions{
+				format:      outputFormat,
 				template:    fmtStr,
 				templateSet: cmd.Flags().Changed("fmt"),
 				noWrap:      noWrap,
 			}
+			exitOnError(cmd, output.validate(), "invalid output options")
 
 			client := NewApiClient(cmd)
 
@@ -68,7 +89,7 @@ line.`,
 			}
 
 			// run in lambda func to be able to defer and delete the query job
-			err := func() error {
+			err = func() error {
 				id, err := client.QueryJobs().Create(repository, api.Query{
 					QueryString:                queryString,
 					Start:                      start,
@@ -164,7 +185,7 @@ line.`,
 	cmd.Flags().StringVarP(&start, "start", "s", "10m", "Query start time")
 	cmd.Flags().StringVarP(&end, "end", "e", "", "Query end time")
 	cmd.Flags().BoolVarP(&live, "live", "l", false, "Run a live search and keep outputting until interrupted.")
-	cmd.Flags().StringVarP(&fmtStr, "fmt", "f", "{@timestamp} {@rawstring}", "Format string for each result row. Used for event lists, and for aggregate results when set explicitly.\n"+
+	cmd.Flags().StringVarP(&fmtStr, "fmt", "f", "{@timestamp} {@rawstring}", "Format string for each result row. Used for event lists, and for aggregate results when set explicitly. Cannot be combined with --format.\n"+
 		"Insert fields by wrapping field names in brackets, e.g. {@timestamp}\n"+
 		"Limited format modifiers are supported such as {@timestamp:40} which will right align and left pad @timestamp to 40 characters.\n"+
 		"{@timestamp:-40} left aligns and right pads to 40 characters.")
@@ -332,6 +353,7 @@ var fieldPrinters = map[string]func(v interface{}) (string, bool){
 }
 
 type searchOutputOptions struct {
+	format      searchOutputFormat
 	template    string
 	templateSet bool
 	noWrap      bool
@@ -343,6 +365,8 @@ type resultPrinter interface {
 
 func newSearchPrinter(w io.Writer, isAggregate bool, opts searchOutputOptions) resultPrinter {
 	switch {
+	case opts.format != searchOutputDefault:
+		return newStructuredPrinter(w, opts.format, isAggregate)
 	case isAggregate && opts.templateSet:
 		return newAggregateTemplatePrinter(w, opts.template)
 	case isAggregate:
@@ -353,7 +377,7 @@ func newSearchPrinter(w io.Writer, isAggregate bool, opts searchOutputOptions) r
 }
 
 type eventListPrinter struct {
-	printedIds     map[string]bool
+	events         *eventTracker
 	printFields    []string
 	w              io.Writer
 	printEventFunc func(io.Writer, map[string]interface{})
@@ -375,8 +399,8 @@ func newAggregateTemplatePrinter(w io.Writer, fmt string) *eventListPrinter {
 
 func newEventListPrinter(w io.Writer, fmt string) *eventListPrinter {
 	e := &eventListPrinter{
-		printedIds: map[string]bool{},
-		w:          w,
+		events: newEventTracker(),
+		w:      w,
 	}
 
 	re := regexp.MustCompile(`(\{[^\}]+\})`)
@@ -439,9 +463,27 @@ func (p *eventListPrinter) print(result api.QueryResult) {
 		return
 	}
 
-	sort.Slice(result.Events, func(i, j int) bool {
-		tsI, hasTsI := result.Events[i]["@timestamp"].(float64)
-		tsJ, hasTsJ := result.Events[j]["@timestamp"].(float64)
+	for _, e := range p.events.newEvents(result.Events) {
+		p.printEventFunc(p.w, e)
+	}
+}
+
+// eventTracker orders event list results by timestamp and drops events that
+// were already printed, so live searches only print new events.
+type eventTracker struct {
+	printedIds map[string]bool
+}
+
+func newEventTracker() *eventTracker {
+	return &eventTracker{printedIds: map[string]bool{}}
+}
+
+// newEvents sorts events by @timestamp in place and returns the ones that have
+// not been returned before. Events without an @id are always returned.
+func (t *eventTracker) newEvents(events []map[string]interface{}) []map[string]interface{} {
+	sort.Slice(events, func(i, j int) bool {
+		tsI, hasTsI := events[i]["@timestamp"].(float64)
+		tsJ, hasTsJ := events[j]["@timestamp"].(float64)
 
 		switch {
 		case hasTsI && hasTsJ:
@@ -455,15 +497,17 @@ func (p *eventListPrinter) print(result api.QueryResult) {
 		}
 	})
 
-	for _, e := range result.Events {
+	var fresh []map[string]interface{}
+	for _, e := range events {
 		id, hasID := e["@id"].(string)
-		if hasID && !p.printedIds[id] {
-			p.printEventFunc(p.w, e)
-			p.printedIds[id] = true
+		if hasID && !t.printedIds[id] {
+			fresh = append(fresh, e)
+			t.printedIds[id] = true
 		} else if !hasID {
-			p.printEventFunc(p.w, e)
+			fresh = append(fresh, e)
 		}
 	}
+	return fresh
 }
 
 type aggregatePrinter struct {
