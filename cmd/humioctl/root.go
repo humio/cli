@@ -97,7 +97,7 @@ Common Management Commands:
 	rootCmd.PersistentFlags().BoolVar(&insecure, "insecure", false, "By default, all encrypted connections will verify that the hostname in the TLS certificate matches the name from the URL. Set this to true to ignore hostname validation.")
 	rootCmd.PersistentFlags().StringVar(&proxyOrganization, "proxy-organization", "", "Commands are executed in the specified organization.")
 	rootCmd.PersistentFlags().StringVar(&unixSocketProxy, "unix-socket-proxy", "", "Path to a unix socket to use as an HTTP proxy.")
-	rootCmd.PersistentFlags().String("format", "", "Change output format of commands, if supported. Valid formats: json")
+	rootCmd.PersistentFlags().String("format", "", "Change output format of commands, if supported. Valid formats: json (search also supports ndjson, csv and tsv)")
 
 	_ = viper.BindPFlag(viperkey.Address, rootCmd.PersistentFlags().Lookup("address"))
 	_ = viper.BindPFlag(viperkey.Token, rootCmd.PersistentFlags().Lookup("token"))
