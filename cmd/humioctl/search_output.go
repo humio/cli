@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -44,12 +43,48 @@ func parseSearchOutputFormat(s string) (searchOutputFormat, error) {
 		names = append(names, string(f))
 	}
 
-	return "", fmt.Errorf("search does not support format %q, valid formats: %s", s, strings.Join(names, ", "))
+	return "", fmt.Errorf("search does not support --format %q (supported: %s)", s, strings.Join(names, ", "))
 }
 
-func (o searchOutputOptions) validate() error {
-	if o.format != searchOutputDefault && o.templateSet {
-		return errors.New("--fmt and --format cannot be used together")
+// resolveSearchOutputFormat works out which output format search uses, and
+// returns warnings to show the user.
+//
+// --format is a global flag, so it can be set by wrappers and aliases for
+// every command. To keep such commands working, "text" and unsupported values
+// fall back to the default output, and the search-specific --fmt and
+// --json-progress flags take precedence over --format.
+func resolveSearchOutputFormat(flag string, templateSet, jsonProgress bool) (searchOutputFormat, []string) {
+	if flag == "text" {
+		return searchOutputDefault, nil
+	}
+
+	format, err := parseSearchOutputFormat(flag)
+	if err != nil {
+		return searchOutputDefault, []string{err.Error() + "; using the default output"}
+	}
+	if format == searchOutputDefault {
+		return format, nil
+	}
+
+	switch {
+	case templateSet:
+		return searchOutputDefault, []string{fmt.Sprintf("--fmt takes precedence over --format %q", flag)}
+	case jsonProgress:
+		return searchOutputDefault, []string{fmt.Sprintf("--json-progress takes precedence over --format %q", flag)}
+	}
+	return format, nil
+}
+
+// validateResult checks that the output format can be used for the result of
+// the query. Live aggregate results are printed in full on every update, which
+// only json can represent as a stream that parsers accept: one array per line.
+func (o searchOutputOptions) validateResult(isAggregate bool) error {
+	if !o.live || !isAggregate {
+		return nil
+	}
+	switch o.format {
+	case searchOutputNDJSON, searchOutputCSV, searchOutputTSV:
+		return fmt.Errorf("--format %s can't be used for live aggregate results, because each update replaces the previous one; use --format json, which writes each update as one line", o.format)
 	}
 	return nil
 }
@@ -57,8 +92,9 @@ func (o searchOutputOptions) validate() error {
 // structuredPrinter writes search results as json, ndjson, csv or tsv.
 //
 // For aggregate results every call to print receives the complete result, so
-// each one is written in full. For event lists only events that have not been
-// written before are written, ordered by timestamp.
+// each one is written in full; validateResult makes sure that only json is
+// used when that happens more than once. For event lists only events that have
+// not been written before are written, ordered by timestamp.
 type structuredPrinter struct {
 	w         io.Writer
 	format    searchOutputFormat
@@ -86,17 +122,13 @@ func newStructuredPrinter(w io.Writer, format searchOutputFormat, isAggregate bo
 
 func (p *structuredPrinter) print(result api.QueryResult) {
 	rows := result.Events
-	if p.snapshots {
-		if p.prints > 0 && p.format != searchOutputJSON {
-			fmt.Fprintln(p.w)
-		}
-	} else {
+	if !p.snapshots {
 		rows = p.events.newEvents(result.Events)
 		if len(rows) == 0 && p.prints > 0 {
 			return
 		}
+		p.prints++
 	}
-	p.prints++
 
 	columns := resultColumns(result.Metadata.FieldOrder, rows)
 
@@ -105,10 +137,8 @@ func (p *structuredPrinter) print(result api.QueryResult) {
 		p.writeJSON(rows, columns)
 	case searchOutputNDJSON:
 		p.writeNDJSON(rows, columns)
-	case searchOutputCSV:
-		p.writeDelimited(',', rows, columns)
-	case searchOutputTSV:
-		p.writeDelimited('\t', rows, columns)
+	case searchOutputCSV, searchOutputTSV:
+		p.writeDelimited(rows, columns)
 	}
 }
 
@@ -134,7 +164,7 @@ func (p *structuredPrinter) writeNDJSON(rows []map[string]interface{}, columns [
 	_, _ = p.w.Write(buf.Bytes())
 }
 
-func (p *structuredPrinter) writeDelimited(comma rune, rows []map[string]interface{}, columns []string) {
+func (p *structuredPrinter) writeDelimited(rows []map[string]interface{}, columns []string) {
 	header := true
 	if !p.snapshots {
 		if p.columns == nil && len(columns) > 0 {
@@ -148,23 +178,43 @@ func (p *structuredPrinter) writeDelimited(comma rune, rows []map[string]interfa
 		return
 	}
 
-	cw := csv.NewWriter(p.w)
-	cw.Comma = comma
-
+	records := make([][]string, 0, len(rows)+1)
 	if header {
-		_ = cw.Write(columns)
+		records = append(records, columns)
 		p.headerWritten = true
 	}
-
-	record := make([]string, len(columns))
 	for _, row := range rows {
+		record := make([]string, len(columns))
 		for i, column := range columns {
 			record[i] = formatDelimitedValue(row[column])
 		}
-		_ = cw.Write(record)
+		records = append(records, record)
 	}
 
-	cw.Flush()
+	if p.format == searchOutputTSV {
+		writeTSV(p.w, records)
+		return
+	}
+	_ = csv.NewWriter(p.w).WriteAll(records)
+}
+
+// tsvEscaper escapes the characters that can't appear in a tsv field, the
+// same way as PostgreSQL's text format and other tsv tools. Fields are never
+// quoted, so the output can be read with tools such as cut and awk.
+var tsvEscaper = strings.NewReplacer(`\`, `\\`, "\t", `\t`, "\n", `\n`, "\r", `\r`)
+
+func writeTSV(w io.Writer, records [][]string) {
+	var buf bytes.Buffer
+	for _, record := range records {
+		for i, field := range record {
+			if i > 0 {
+				buf.WriteByte('\t')
+			}
+			buf.WriteString(tsvEscaper.Replace(field))
+		}
+		buf.WriteByte('\n')
+	}
+	_, _ = w.Write(buf.Bytes())
 }
 
 // resultColumns returns the columns for a set of rows: the fields in

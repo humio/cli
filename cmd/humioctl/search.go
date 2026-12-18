@@ -45,17 +45,23 @@ For output that scripts can rely on, use --format:
   json    one JSON array per line (one line per update with --live)
   ndjson  one JSON object per line
   csv     comma-separated values with a header row
-  tsv     tab-separated values with a header row
+  tsv     tab-separated values with a header row; tabs, newlines, carriage
+          returns and backslashes in values are written as \t, \n, \r and \\
+
+--format text is the same as not setting --format. --fmt and --json-progress
+take precedence over --format.
 
 Values are output as LogScale returns them: most fields are strings, and
 @timestamp is a number of milliseconds since the epoch. Columns follow the
-field order of the query.
+field order of the query. Values are not changed to stop spreadsheet
+applications from reading them as formulas, so take care when opening csv or
+tsv output from untrusted logs in a spreadsheet.
 
 Aggregate rows are printed in the order the query produced them. With --live,
 aggregate results are printed in full on every update, separated by a blank
-line; with --format json each update is one line instead, and csv and tsv
-repeat the header. For event lists, csv and tsv columns are fixed by the first
-events printed.`,
+line. With --format json, each update is one line; ndjson, csv and tsv can't be
+used for live aggregate results. For event lists, only new events are printed,
+and csv and tsv columns are fixed by the first events printed.`,
 		Example: `  humioctl search --fmt '{status} {_count}' myrepo 'groupBy(status)'
   humioctl search --format csv myrepo 'groupBy(status)'
   humioctl search --format ndjson myrepo 'table([@timestamp, status, url])' | jq .`,
@@ -66,15 +72,18 @@ events printed.`,
 
 			formatFlag, err := cmd.Flags().GetString("format")
 			exitOnError(cmd, err, "error reading format flag")
-			outputFormat, err := parseSearchOutputFormat(formatFlag)
-			exitOnError(cmd, err, "invalid output options")
+			templateSet := cmd.Flags().Changed("fmt")
+			outputFormat, warnings := resolveSearchOutputFormat(formatFlag, templateSet, jsonProgress)
+			for _, w := range warnings {
+				cmd.PrintErrf("warning: %s\n", w)
+			}
 			output := searchOutputOptions{
 				format:      outputFormat,
 				template:    fmtStr,
-				templateSet: cmd.Flags().Changed("fmt"),
+				templateSet: templateSet,
 				noWrap:      noWrap,
+				live:        live,
 			}
-			exitOnError(cmd, output.validate(), "invalid output options")
 
 			client := NewApiClient(cmd)
 
@@ -102,11 +111,6 @@ events printed.`,
 					return err
 				}
 
-				var progress *queryResultProgressBar
-				if !noProgress {
-					progress = newQueryResultProgressBar()
-				}
-
 				defer func(id string) {
 					// Humio will eventually delete the query when we stop polling and we can't do much about errors here.
 					_ = client.QueryJobs().Delete(repository, id)
@@ -122,6 +126,17 @@ events printed.`,
 
 				if err != nil {
 					return err
+				}
+
+				// Whether the result is an aggregate is only known once the
+				// query has started, so this can't be checked earlier.
+				if err := output.validateResult(result.Metadata.IsAggregate); err != nil {
+					return err
+				}
+
+				var progress *queryResultProgressBar
+				if !noProgress {
+					progress = newQueryResultProgressBar()
 				}
 
 				printer := newSearchPrinter(cmd.OutOrStdout(), result.Metadata.IsAggregate, output)
@@ -185,7 +200,7 @@ events printed.`,
 	cmd.Flags().StringVarP(&start, "start", "s", "10m", "Query start time")
 	cmd.Flags().StringVarP(&end, "end", "e", "", "Query end time")
 	cmd.Flags().BoolVarP(&live, "live", "l", false, "Run a live search and keep outputting until interrupted.")
-	cmd.Flags().StringVarP(&fmtStr, "fmt", "f", "{@timestamp} {@rawstring}", "Format string for each result row. Used for event lists, and for aggregate results when set explicitly. Cannot be combined with --format.\n"+
+	cmd.Flags().StringVarP(&fmtStr, "fmt", "f", "{@timestamp} {@rawstring}", "Format string for each result row. Used for event lists, and for aggregate results when set explicitly. Takes precedence over --format.\n"+
 		"Insert fields by wrapping field names in brackets, e.g. {@timestamp}\n"+
 		"Limited format modifiers are supported such as {@timestamp:40} which will right align and left pad @timestamp to 40 characters.\n"+
 		"{@timestamp:-40} left aligns and right pads to 40 characters.")
@@ -357,6 +372,7 @@ type searchOutputOptions struct {
 	template    string
 	templateSet bool
 	noWrap      bool
+	live        bool
 }
 
 type resultPrinter interface {

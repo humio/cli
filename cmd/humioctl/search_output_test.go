@@ -18,15 +18,65 @@ func TestParseSearchOutputFormat(t *testing.T) {
 	}
 }
 
-func TestSearchOutputOptionsValidate(t *testing.T) {
-	if err := (searchOutputOptions{format: searchOutputCSV, templateSet: true}).validate(); err == nil {
-		t.Error("--fmt together with --format should be rejected")
+func TestResolveSearchOutputFormat(t *testing.T) {
+	tests := []struct {
+		name         string
+		flag         string
+		templateSet  bool
+		jsonProgress bool
+		want         searchOutputFormat
+		warning      string
+	}{
+		{"not set", "", false, false, searchOutputDefault, ""},
+		{"text", "text", false, false, searchOutputDefault, ""},
+		{"json", "json", false, false, searchOutputJSON, ""},
+		{"ndjson", "ndjson", false, false, searchOutputNDJSON, ""},
+		{"csv", "csv", false, false, searchOutputCSV, ""},
+		{"tsv", "tsv", false, false, searchOutputTSV, ""},
+		{"unsupported", "yaml", false, false, searchOutputDefault, `search does not support --format "yaml" (supported: json, ndjson, csv, tsv); using the default output`},
+		{"--fmt", "csv", true, false, searchOutputDefault, `--fmt takes precedence over --format "csv"`},
+		{"--json-progress", "json", false, true, searchOutputDefault, `--json-progress takes precedence over --format "json"`},
+		{"text with --fmt", "text", true, false, searchOutputDefault, ""},
+		{"unsupported with --fmt", "yaml", true, false, searchOutputDefault, `search does not support --format "yaml" (supported: json, ndjson, csv, tsv); using the default output`},
 	}
-	if err := (searchOutputOptions{format: searchOutputCSV}).validate(); err != nil {
-		t.Errorf("--format alone should be accepted: %v", err)
+
+	for _, tt := range tests {
+		got, warnings := resolveSearchOutputFormat(tt.flag, tt.templateSet, tt.jsonProgress)
+		if got != tt.want {
+			t.Errorf("%s: format = %q, want %q", tt.name, got, tt.want)
+		}
+		var want []string
+		if tt.warning != "" {
+			want = []string{tt.warning}
+		}
+		if !reflect.DeepEqual(warnings, want) {
+			t.Errorf("%s: warnings = %q, want %q", tt.name, warnings, want)
+		}
 	}
-	if err := (searchOutputOptions{templateSet: true}).validate(); err != nil {
-		t.Errorf("--fmt alone should be accepted: %v", err)
+}
+
+func TestSearchOutputOptionsValidateResult(t *testing.T) {
+	tests := []struct {
+		format      searchOutputFormat
+		live        bool
+		isAggregate bool
+		wantErr     bool
+	}{
+		{searchOutputNDJSON, true, true, true},
+		{searchOutputCSV, true, true, true},
+		{searchOutputTSV, true, true, true},
+		{searchOutputJSON, true, true, false},
+		{searchOutputDefault, true, true, false},
+		{searchOutputCSV, false, true, false},
+		{searchOutputCSV, true, false, false},
+		{searchOutputNDJSON, true, false, false},
+	}
+
+	for _, tt := range tests {
+		err := searchOutputOptions{format: tt.format, live: tt.live}.validateResult(tt.isAggregate)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("format=%q live=%v aggregate=%v: err = %v, want error: %v", tt.format, tt.live, tt.isAggregate, err, tt.wantErr)
+		}
 	}
 }
 
@@ -78,14 +128,18 @@ func TestStructuredPrinterAggregateCSV(t *testing.T) {
 func TestStructuredPrinterAggregateTSV(t *testing.T) {
 	var buf bytes.Buffer
 	p := newStructuredPrinter(&buf, searchOutputTSV, true)
-	p.print(aggregateResult([]string{"name", "n"},
+	p.print(aggregateResult([]string{"name", "odd\tcolumn", "n"},
 		map[string]interface{}{"name": "a\tb", "n": "1"},
-		map[string]interface{}{"name": "c, d", "n": "2"},
+		map[string]interface{}{"name": "line1\nline2\r", "n": "2"},
+		map[string]interface{}{"name": `{"msg":"C:\\temp"}`, "n": "3"},
+		map[string]interface{}{"name": " leading space", "odd\tcolumn": "c, d", "n": "4"},
 	))
 
-	want := "name\tn\n" +
-		"\"a\tb\"\t1\n" +
-		"c, d\t2\n"
+	want := "name\todd\\tcolumn\tn\n" +
+		"a\\tb\t\t1\n" +
+		"line1\\nline2\\r\t\t2\n" +
+		`{"msg":"C:\\\\temp"}` + "\t\t3\n" +
+		" leading space\tc, d\t4\n"
 	if got := buf.String(); got != want {
 		t.Errorf("got:\n%q\nwant:\n%q", got, want)
 	}
@@ -113,27 +167,15 @@ func TestStructuredPrinterAggregateEmpty(t *testing.T) {
 	}
 }
 
-func TestStructuredPrinterAggregateLiveSnapshots(t *testing.T) {
-	first := aggregateResult([]string{"k", "_count"}, map[string]interface{}{"k": "a", "_count": "1"})
-	second := aggregateResult([]string{"k", "_count"}, map[string]interface{}{"k": "a", "_count": "2"})
+func TestStructuredPrinterAggregateLiveJSON(t *testing.T) {
+	var buf bytes.Buffer
+	p := newStructuredPrinter(&buf, searchOutputJSON, true)
+	p.print(aggregateResult([]string{"k", "_count"}, map[string]interface{}{"k": "a", "_count": "1"}))
+	p.print(aggregateResult([]string{"k", "_count"}, map[string]interface{}{"k": "a", "_count": "2"}))
 
-	tests := []struct {
-		format searchOutputFormat
-		want   string
-	}{
-		{searchOutputJSON, `[{"k":"a","_count":"1"}]` + "\n" + `[{"k":"a","_count":"2"}]` + "\n"},
-		{searchOutputNDJSON, `{"k":"a","_count":"1"}` + "\n\n" + `{"k":"a","_count":"2"}` + "\n"},
-		{searchOutputCSV, "k,_count\na,1\n\nk,_count\na,2\n"},
-	}
-
-	for _, tt := range tests {
-		var buf bytes.Buffer
-		p := newStructuredPrinter(&buf, tt.format, true)
-		p.print(first)
-		p.print(second)
-		if got := buf.String(); got != tt.want {
-			t.Errorf("%s: got:\n%q\nwant:\n%q", tt.format, got, tt.want)
-		}
+	want := `[{"k":"a","_count":"1"}]` + "\n" + `[{"k":"a","_count":"2"}]` + "\n"
+	if got := buf.String(); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
 	}
 }
 
